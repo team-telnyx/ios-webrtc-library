@@ -18,6 +18,7 @@ Environment:
 import os
 import re
 import json
+import subprocess
 import requests
 from dataclasses import dataclass
 
@@ -26,6 +27,10 @@ GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "team-telnyx/ios-webrtc-librar
 FRAMEWORK_NAME = os.environ.get("FRAMEWORK_NAME", "TelnyxWebRTC")
 PODSPEC = "Telnyx-WebRTC-lib.podspec"
 BASE_BRANCH = "main"
+# Seconds without a response before a request fails (per connect/read, not total).
+API_TIMEOUT = 60
+UPLOAD_TIMEOUT = 600
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 
 
 @dataclass
@@ -45,13 +50,40 @@ class BuildMetadata:
 
 
 def fail(message):
-    print(f"❌ {message}")
+    print(f"❌ {message}", flush=True)
     os._exit(os.EX_SOFTWARE)
+
+
+def parseMilestone(milestoneInput):
+    """MILESTONE must be a plain number, e.g. "150"."""
+    milestoneInput = (milestoneInput or "").strip()
+    if not milestoneInput.isascii() or not milestoneInput.isdigit():
+        raise ValueError("MILESTONE must be a milestone number, e.g. MILESTONE=150")
+    return int(milestoneInput)
+
+
+def parseReleaseVersion(versionInput, milestone):
+    """RELEASE_VERSION must be <milestone>.<minor>.<patch>, e.g. 150.0.1; defaults to <milestone>.0.0.
+
+    It names the git branch, tag and commit, so anything else (including shell
+    metacharacters) is rejected before any build or API work.
+    """
+    version = (versionInput or "").strip() or f"{milestone}.0.0"
+    if not VERSION_PATTERN.fullmatch(version):
+        raise ValueError(f"RELEASE_VERSION must look like {milestone}.0.1, got: {version!r}")
+    if int(version.split(".")[0]) != milestone:
+        raise ValueError(f"RELEASE_VERSION {version} does not match milestone M{milestone}")
+    return version
+
+
+def run(args):
+    """Runs a command without a shell; returns True on success."""
+    return subprocess.run(args).returncode == 0
 
 
 def getRelease(milestone, version):
     """Resolve the WebRTC branch head for a milestone from the Chromium Dashboard."""
-    response = requests.get(f"https://chromiumdash.appspot.com/fetch_milestones?mstone={milestone}")
+    response = requests.get("https://chromiumdash.appspot.com/fetch_milestones", params={"mstone": milestone}, timeout=API_TIMEOUT)
     response.raise_for_status()
     milestones = response.json()
     if not milestones or not milestones[0].get("webrtc_branch"):
@@ -65,7 +97,7 @@ def githubHeaders():
 
 
 def releaseExists(version):
-    response = requests.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{version}", headers=githubHeaders())
+    response = requests.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{version}", headers=githubHeaders(), timeout=API_TIMEOUT)
     return response.status_code == requests.codes.ok
 
 
@@ -74,7 +106,7 @@ def buildWebRTC(branch):
     os.environ["IOS"] = "true"
     os.environ.setdefault("MACOS", "false")
     os.environ.setdefault("MAC_CATALYST", "false")
-    return os.system('sh scripts/build.sh') == 0
+    return run(["sh", "scripts/build.sh"])
 
 
 def getBuildMetadata(outputDir):
@@ -97,7 +129,7 @@ def createReleaseDraft(release, buildMetadata):
         'draft': True,
         'body': body
     }
-    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/releases", json=fields, headers=githubHeaders())
+    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/releases", json=fields, headers=githubHeaders(), timeout=API_TIMEOUT)
     if response.status_code != requests.codes.created:
         print(response.json())
         fail("Failed creating release draft")
@@ -110,7 +142,7 @@ def uploadReleaseAsset(url, assetLocalPath, assetName):
     params = {'name': assetName}
     headers = {'Authorization': f'token {GITHUB_TOKEN}', 'Content-Length': str(size), 'Content-Type': 'Application/zip'}
     with open(assetLocalPath, 'rb') as fileToUpload:
-        response = requests.post(url, params=params, data=fileToUpload, headers=headers)
+        response = requests.post(url, params=params, data=fileToUpload, headers=headers, timeout=UPLOAD_TIMEOUT)
     success = response.status_code == requests.codes.created
     if not success:
         print(response)
@@ -126,7 +158,7 @@ def createPullRequest(release, head):
                 f'Merge this PR **before** publishing the draft release: publishing creates the {release.version} tag on main, '
                 f'and SPM reads Package.swift (URL and checksum) from that tag.'
     }
-    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/pulls", json=body, headers=githubHeaders())
+    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/pulls", json=body, headers=githubHeaders(), timeout=API_TIMEOUT)
     success = response.status_code == requests.codes.created
     if not success:
         print(response)
@@ -165,11 +197,11 @@ if __name__ == "__main__":
     if not GITHUB_TOKEN:
         fail("GITHUB_TOKEN environment variable is not provided")
 
-    milestoneInput = os.environ.get("MILESTONE", "").strip()
-    if not milestoneInput.isdigit():
-        fail("MILESTONE environment variable must be a milestone number, e.g. MILESTONE=150")
-    milestone = int(milestoneInput)
-    version = os.environ.get("RELEASE_VERSION", "").strip() or f"{milestone}.0.0"
+    try:
+        milestone = parseMilestone(os.environ.get("MILESTONE"))
+        version = parseReleaseVersion(os.environ.get("RELEASE_VERSION"), milestone)
+    except ValueError as error:
+        fail(str(error))
 
     print(f"➡️ Resolving WebRTC branch for M{milestone}...")
     release = getRelease(milestone, version)
@@ -210,16 +242,18 @@ if __name__ == "__main__":
 
     print("➡️ Creating local branch...")
     releaseBranch = f'release-{release.version}'
-    if os.system(f'git checkout -b {releaseBranch}') != 0:
+    if not run(["git", "checkout", "-b", releaseBranch]):
         fail(f"Failed creating branch {releaseBranch}")
 
     print("➡️ Applying code changes...")
     updatePackageFiles(release, buildMetadata)
 
     print("➡️ Committing and pushing code to remote...")
-    os.system(f'git add Package.swift {PODSPEC} README.md')
-    os.system(f'git commit -m "Release {release.version} (WebRTC M{release.milestone})"')
-    if os.system(f'git push origin {releaseBranch}') != 0:
+    if not run(["git", "add", "Package.swift", PODSPEC, "README.md"]):
+        fail("Failed staging release files")
+    if not run(["git", "commit", "-m", f"Release {release.version} (WebRTC M{release.milestone})"]):
+        fail("Failed committing release files")
+    if not run(["git", "push", "origin", releaseBranch]):
         fail("Failed pushing release branch")
 
     print("➡️ Creating pull request...")
