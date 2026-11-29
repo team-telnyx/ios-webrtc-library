@@ -13,8 +13,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "TelnyxWebRTC",
-            url: "https://github.com/team-telnyx/ios-webrtc-library/releases/download/150.0.0/TelnyxWebRTC-M150.xcframework.zip",
-            checksum: "ea6ebc39ba97b2b3aef808fb0397c8e6f6bb72ec6b123067972f0f1e1ec83c37"
+            url: "https://github.com/team-telnyx/ios-webrtc-library/releases/download/150.0.1/TelnyxWebRTC-M150.xcframework.zip",
+            checksum: "6c353d8cd651ee0087ee6e3cabfce447e81c0e75978de24482c40e668626c5ea"
         ),
     ]
 )

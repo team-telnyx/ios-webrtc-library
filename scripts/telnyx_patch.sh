@@ -136,6 +136,21 @@ apply() {
         done
     done
 
+    # 4c. Category names on Apple classes, e.g. `UIDevice (RTCDevice)` -> `UIDevice (TNXRTCDevice)`.
+    #     The runtime does not need unique category names, but clang warns "duplicate
+    #     definition of category" when a Swift file imports both this and another WebRTC
+    #     module, which breaks builds with warnings as errors. Matches every category on an
+    #     Apple class, so ones added in a new milestone are renamed too.
+    CATEGORY_DECL="^(@(interface|implementation)[[:space:]]+(NS|UI|AV|CA|CB|CM|MTK|GLK)[A-Za-z0-9_]*[[:space:]]*\\()[[:space:]]*([A-Za-z0-9_]+)[[:space:]]*\\)"
+    files="$(cd "$SRC_DIR" && grep -rlE "$CATEGORY_DECL" sdk --include='*.h' --include='*.m' --include='*.mm' || true)"
+    if [ -z "$files" ]; then
+        echo "❌ telnyx_patch: no categories on Apple classes found in sdk/ (expected e.g. UIDevice (RTCDevice))"
+        exit 1
+    fi
+    for f in $files; do
+        sed -i '' -E "s/${CATEGORY_DECL}/\\1${OBJC_PREFIX}\\4)/" "$SRC_DIR/$f"
+    done
+
     # 5. Bake the prefix into the shipped RTCMacros.h. `rtc_objc_prefix` only passes
     #    -DRTC_OBJC_TYPE_PREFIX=... while compiling WebRTC itself; apps compiling against
     #    the framework headers would otherwise get an empty prefix, see `RTCPeerConnection`,
