@@ -9,8 +9,9 @@
 ##   - headers import <${FRAMEWORK_NAME}/...> and never <WebRTC/...>
 ##   - every Objective-C class and protocol defined in the binary starts with ${OBJC_PREFIX}
 ##     (the Objective-C runtime keeps one class per name per process, unlike C/C++ symbols)
-## Categories on Apple classes (NSString, UIDevice, ...) are reported as warnings: their
-## methods are not renamed by `rtc_objc_prefix`.
+##   - every category on an Apple class (NSString, UIDevice, ...) has a ${OBJC_PREFIX} name and
+##     only ${OBJC_PREFIX}-lowercase_ methods (they are merged into the shared Apple class)
+##   - a Swift app compiles and links against the framework
 ##
 ## Usage: sh scripts/verify_namespace.sh <path/to/TelnyxWebRTC.xcframework>
 ## Exits non-zero if any check fails.
@@ -120,6 +121,14 @@ for SLICE in "$XCFRAMEWORK"/*/; do
         ok "all ${CATEGORY_COUNT} category methods on Apple classes start with ${SELECTOR_PREFIX}"
     else
         fail "category methods on Apple classes without ${SELECTOR_PREFIX} prefix: $(echo $BAD_CATEGORY_METHODS)"
+    fi
+    # Category names: a duplicate one makes clang warn when both WebRTC modules are imported.
+    CATEGORY_NAMES="$(printf '%s\n' "$CATEGORY_METHODS" | grep . | awk '{ print $1 }' | sort -u)"
+    BAD_CATEGORY_NAMES="$(printf '%s\n' "$CATEGORY_NAMES" | grep . | grep -v "(${OBJC_PREFIX}")"
+    if [ -z "$BAD_CATEGORY_NAMES" ]; then
+        ok "all $(printf '%s\n' "$CATEGORY_NAMES" | grep -c .) category names on Apple classes start with ${OBJC_PREFIX}"
+    else
+        fail "category names on Apple classes without ${OBJC_PREFIX} prefix: $(echo $BAD_CATEGORY_NAMES)"
     fi
     rm -f "$DUMP"
 done

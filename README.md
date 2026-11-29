@@ -30,11 +30,12 @@ This build renames all of them:
 | Bundle identifier | `org.webrtc.WebRTC` | `com.telnyx.webrtc.lib` |
 | Objective-C classes and protocols | `RTCPeerConnection` | `TNXRTCPeerConnection` |
 | Internal Objective-C classes | `RTCNetworkMonitor` | `TNXRTCNetworkMonitor` |
+| Categories on Apple classes | `UIDevice (RTCDevice)` | `UIDevice (TNXRTCDevice)` |
 | Methods added to Apple classes | `-[NSString stdString]` | `-[NSString tnx_stdString]` |
 
 C functions, constants and enums (`RTCInitializeSSL()`, `kRTCMediaStreamTrackKindAudio`, `RTCSdpType`) and C++ symbols are not renamed: a dynamic framework resolves them by image (two-level namespace), so they cannot clash.
 
-Each build is checked by [`scripts/verify_namespace.sh`](scripts/verify_namespace.sh), which fails the build if any framework name, bundle identifier, header import, Objective-C class, protocol or category method on an Apple class is left in the standard namespace, and compiles and links a Swift test app against the framework.
+Each build is checked by [`scripts/verify_namespace.sh`](scripts/verify_namespace.sh), which fails the build if any framework name, bundle identifier, header import, Objective-C class, protocol, or category name or method on an Apple class is left in the standard namespace, and compiles and links a Swift test app against the framework.
 
 ## 📢 Requirements
 * iOS 12+
@@ -50,7 +51,7 @@ Each build is checked by [`scripts/verify_namespace.sh`](scripts/verify_namespac
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/team-telnyx/ios-webrtc-library.git", .upToNextMajor(from: "150.0.0"))
+    .package(url: "https://github.com/team-telnyx/ios-webrtc-library.git", .upToNextMajor(from: "150.0.1"))
 ]
 ```
 
@@ -59,7 +60,7 @@ and add the `TelnyxWebRTC` product to your target.
 ### CocoaPods
 
 ```ruby
-pod 'Telnyx-WebRTC-lib', '~> 150.0.0'
+pod 'Telnyx-WebRTC-lib', '~> 150.0.1'
 ```
 
 ## 👷 Usage
@@ -112,7 +113,7 @@ The script re-runs the namespace verification on the zip, writes the checksum in
 How the build works:
 
 1. [`scripts/build.sh`](scripts/build.sh) downloads `depot_tools` and the WebRTC source, and checks out the requested branch.
-2. [`scripts/telnyx_patch.sh`](scripts/telnyx_patch.sh) renames the framework, bundle identifier and header imports; 7 internal classes that WebRTC declares without its prefix macro (e.g. `RTCNetworkMonitor`, `RTCNativeAudioSessionDelegateAdapter`, `RTCPeerConnectionFactoryBuilder`); and 7 methods WebRTC adds to `NSString`, `UIDevice` and `AVCaptureSession` (to `tnx_…`). It also sets the `TNX` prefix as the default in the shipped `RTCMacros.h`, so apps see the same names as the binary.
+2. [`scripts/telnyx_patch.sh`](scripts/telnyx_patch.sh) renames the framework, bundle identifier and header imports; 7 internal classes that WebRTC declares without its prefix macro (e.g. `RTCNetworkMonitor`, `RTCNativeAudioSessionDelegateAdapter`, `RTCPeerConnectionFactoryBuilder`); 7 methods WebRTC adds to `NSString`, `UIDevice` and `AVCaptureSession` (to `tnx_…`); and the names of those categories (to `TNX…`). It also sets the `TNX` prefix as the default in the shipped `RTCMacros.h`, so apps see the same names as the binary.
 3. The GN argument `rtc_objc_prefix="TNX"` prefixes all public Objective-C classes and protocols.
 4. The device and simulator slices are combined into `TelnyxWebRTC.xcframework`.
 5. [`scripts/verify_namespace.sh`](scripts/verify_namespace.sh) checks the result before it is zipped.
