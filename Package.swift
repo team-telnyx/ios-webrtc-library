@@ -2,19 +2,19 @@
 import PackageDescription
 
 let package = Package(
-    name: "WebRTC",
-    platforms: [.iOS(.v10), .macOS(.v10_11)],
+    name: "TelnyxWebRTC",
+    platforms: [.iOS(.v12)],
     products: [
         .library(
-            name: "WebRTC",
-            targets: ["WebRTC"]),
+            name: "TelnyxWebRTC",
+            targets: ["TelnyxWebRTC"]),
     ],
     dependencies: [ ],
     targets: [
         .binaryTarget(
-            name: "WebRTC",
-            url: "https://github.com/stasel/WebRTC/releases/download/158.0.0/WebRTC-M158.xcframework.zip",
-            checksum: "dd26ba28fb9c8dbc82f4be3085e8d112a4e2a4e654e1786a9977a748c24c4912"
+            name: "TelnyxWebRTC",
+            url: "https://github.com/team-telnyx/ios-webrtc-library/releases/download/150.0.0/TelnyxWebRTC-M150.xcframework.zip",
+            checksum: "ea6ebc39ba97b2b3aef808fb0397c8e6f6bb72ec6b123067972f0f1e1ec83c37"
         ),
     ]
 )

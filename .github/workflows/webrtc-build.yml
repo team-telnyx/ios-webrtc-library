@@ -1,5 +1,8 @@
-name: WebRTC Manual Build
-run-name: WebRTC Manual Build
+name: TelnyxWebRTC Manual Build
+run-name: TelnyxWebRTC Manual Build (${{ inputs.branch }})
+
+# Builds TelnyxWebRTC.xcframework and uploads it as a workflow artifact only.
+# Nothing is released. Use this to test a milestone before running "TelnyxWebRTC Release".
 
 env:
   XCODE_VERSION: 26.5
@@ -8,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: "webRTC branch head. Ex: branch-heads/6167"
+        description: "WebRTC branch head. M150 = branch-heads/7871 (see https://chromiumdash.appspot.com/branches)"
         required: true
-        default: "branch-heads/0000"
+        default: "branch-heads/7871"
         type: string
       ios:
         description: "Build iOS libraries"
@@ -20,16 +23,17 @@ on:
       macos:
         description: "Build macOS libraries"
         required: true
-        default: true
+        default: false
         type: boolean
       maccatalyst:
         description: "Build macOS Catalyst libraries"
         required: true
-        default: true
+        default: false
         type: boolean
 jobs:
   Build-Script:
     runs-on: macos-latest
+    timeout-minutes: 360
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -44,7 +48,7 @@ jobs:
       - name: Setup Xcode
         run: sudo xcode-select -s /Applications/Xcode_${{ env.XCODE_VERSION }}.app
 
-      - name: Building WebRTC framework
+      - name: Building TelnyxWebRTC framework
         run: |
           sh scripts/clean.sh
           sh scripts/build.sh
@@ -56,5 +60,8 @@ jobs:
       - name: Upload framework
         uses: actions/upload-artifact@v6
         with:
-          name: WebRTC.xcframework
-          path: out/WebRTC-*.xcframework.zip
+          name: TelnyxWebRTC.xcframework
+          path: |
+            out/TelnyxWebRTC-*.xcframework.zip
+            out/TelnyxWebRTC-*-dSYM.zip
+            out/metadata.json

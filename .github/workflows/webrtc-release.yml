@@ -1,14 +1,33 @@
-name: WebRTC Release
-run-name: WebRTC Release
+name: TelnyxWebRTC Release
+run-name: TelnyxWebRTC Release (M${{ inputs.milestone }})
+
+# Builds one WebRTC milestone, creates a DRAFT GitHub release with the xcframework and
+# dSYMs, and opens a PR that points Package.swift / the podspec at it.
+# Manual only: the Telnyx SDK moves to a new WebRTC milestone on purpose, never on a schedule.
 
 env:
   XCODE_VERSION: 26.5
 
 on:
   workflow_dispatch:
+    inputs:
+      milestone:
+        description: "WebRTC milestone to build, e.g. 150"
+        required: true
+        default: "150"
+        type: string
+      release_version:
+        description: "Release tag. Leave empty for <milestone>.0.0; use e.g. 150.0.1 to rebuild a milestone"
+        required: false
+        default: ""
+        type: string
 jobs:
   Build-Script:
     runs-on: macos-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      pull-requests: write
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -34,7 +53,15 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
-      - name: Running WebRTC release checks
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Building and releasing TelnyxWebRTC
         run: |
           sh scripts/clean.sh
           python -u scripts/release.py
+        env:
+          MILESTONE: ${{ inputs.milestone }}
+          RELEASE_VERSION: ${{ inputs.release_version }}

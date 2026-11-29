@@ -1,17 +1,39 @@
+"""Build a TelnyxWebRTC release for one WebRTC milestone and open a release PR.
+
+Based on the release script by Stasel (https://github.com/stasel/WebRTC), BSD-3 License.
+
+Unlike upstream, releases are never automatic: the milestone is always given explicitly,
+so the Telnyx SDK only moves to a new WebRTC version on purpose.
+
+Usage (from the repository root):
+    GITHUB_TOKEN=... MILESTONE=150 python scripts/release.py
+
+Environment:
+    MILESTONE       WebRTC/Chromium milestone to build, e.g. 150 (required)
+    RELEASE_VERSION Release tag, defaults to "<MILESTONE>.0.0". Use e.g. 150.0.1 to
+                    rebuild the same milestone.
+    MACOS, MAC_CATALYST  "true" to also build those slices (default: iOS only)
+"""
+
 import os
+import re
 import json
 import requests
-from datetime import datetime, timedelta
 from dataclasses import dataclass
 
-GITHUB_TOKEN=os.environ.get("GITHUB_TOKEN")
-GITHUB_REPO=os.environ.get("GITHUB_REPOSITORY", "stasel/WebRTC")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GITHUB_REPO = os.environ.get("GITHUB_REPOSITORY", "team-telnyx/ios-webrtc-library")
+FRAMEWORK_NAME = os.environ.get("FRAMEWORK_NAME", "TelnyxWebRTC")
+PODSPEC = "Telnyx-WebRTC-lib.podspec"
+BASE_BRANCH = "main"
+
 
 @dataclass
-class NextReleaseResult:
-    version: int
-    releaseDate: datetime
+class Release:
+    milestone: int
+    version: str
     branch: str
+
 
 @dataclass
 class BuildMetadata:
@@ -21,192 +43,187 @@ class BuildMetadata:
     branch: str
     dsym: str
 
-def getStableMilestone():
-    """Find the current stable milestone from the Chromium Dashboard."""
-    try:
-        response = requests.get("https://chromiumdash.appspot.com/fetch_milestones")
-        response.raise_for_status()
-        milestones = response.json()
-        stable = [m for m in milestones if m.get("schedule_phase") == "stable"]
-        if stable:
-            return int(max(stable, key=lambda m: m["milestone"])["milestone"])
-        print("Warning: no milestone with schedule_phase 'stable' found")
-    except (requests.RequestException, KeyError, ValueError, TypeError) as e:
-        print(f"Warning: failed to fetch stable milestone: {e}")
-    return None
 
-def getNextRelease():
-    # Get current version
-    releases = requests.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases", headers={'Authorization': f"token {GITHUB_TOKEN}"}).json()
-    latestReleaseVersion = int(releases[0]["tag_name"].split(".")[0])
-    latestReleaseDate = datetime.fromisoformat(releases[0]["published_at"].replace("Z", ""))
-    print(f"Latest release: version {latestReleaseVersion}, date: {latestReleaseDate}")
+def fail(message):
+    print(f"❌ {message}")
+    os._exit(os.EX_SOFTWARE)
 
-    # Get the current stable milestone
-    stableMilestone = getStableMilestone()
-    if not stableMilestone:
-        print("❌ Could not determine current stable milestone")
-        os._exit(os.EX_SOFTWARE)
 
-    nextReleaseVersion = max(latestReleaseVersion + 1, stableMilestone)
-    if nextReleaseVersion > latestReleaseVersion + 1:
-        print(f"Current stable milestone is M{stableMilestone}, skipping ahead from M{latestReleaseVersion + 1}")
+def getRelease(milestone, version):
+    """Resolve the WebRTC branch head for a milestone from the Chromium Dashboard."""
+    response = requests.get(f"https://chromiumdash.appspot.com/fetch_milestones?mstone={milestone}")
+    response.raise_for_status()
+    milestones = response.json()
+    if not milestones or not milestones[0].get("webrtc_branch"):
+        fail(f"No WebRTC branch found for milestone M{milestone}")
+    branch = "branch-heads/" + milestones[0]["webrtc_branch"]
+    return Release(milestone=milestone, version=version, branch=branch)
 
-    milestones = requests.get(f"https://chromiumdash.appspot.com/fetch_milestone_schedule?mstone={nextReleaseVersion}").json()
-    nextReleaseDate = datetime.fromisoformat(milestones["mstones"][0]["stable_date"])
-    print(f"Next release:   version {nextReleaseVersion}, date: {nextReleaseDate}")
 
-    # Get next version branch
-    releases = requests.get(f"https://chromiumdash.appspot.com/fetch_milestones?mstone={nextReleaseVersion}").json()
-    nextReleaseBranch = "branch-heads/" + releases[0]["webrtc_branch"]
+def githubHeaders():
+    return {'accept': 'application/vnd.github.v3+json', 'Authorization': f'token {GITHUB_TOKEN}'}
 
-    return NextReleaseResult(version = nextReleaseVersion, releaseDate = nextReleaseDate, branch = nextReleaseBranch)
 
-def isReleaseAvailable(release):
-    return datetime.today() >= (release.releaseDate + timedelta(days=1))
+def releaseExists(version):
+    response = requests.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{version}", headers=githubHeaders())
+    return response.status_code == requests.codes.ok
+
 
 def buildWebRTC(branch):
     os.environ["BRANCH"] = branch
     os.environ["IOS"] = "true"
-    os.environ["MACOS"] = "true"
-    os.environ["MAC_CATALYST"] = "true"
-
+    os.environ.setdefault("MACOS", "false")
+    os.environ.setdefault("MAC_CATALYST", "false")
     return os.system('sh scripts/build.sh') == 0
+
 
 def getBuildMetadata(outputDir):
     with open(f"{outputDir}/metadata.json", 'r') as f:
         jsonData = json.loads(f.read())
-        return BuildMetadata(filename = jsonData['file'], checksum = jsonData['checksum'], commit = jsonData['commit'], branch = jsonData['branch'], dsym = jsonData['dsym'])
+        return BuildMetadata(filename=jsonData['file'], checksum=jsonData['checksum'], commit=jsonData['commit'], branch=jsonData['branch'], dsym=jsonData['dsym'])
+
 
 def createReleaseDraft(release, buildMetadata):
-    body = f"Release notes: https://webrtc.googlesource.com/src.git/+log/refs/{buildMetadata.branch}/\n"
+    body = f"{FRAMEWORK_NAME} built from Google WebRTC M{release.milestone}.\n\n"
+    body += f"Release notes: https://webrtc.googlesource.com/src.git/+log/refs/{buildMetadata.branch}/\n"
     body += f"WebRTC Branch: [{buildMetadata.branch}](https://chromium.googlesource.com/external/webrtc/+log/{buildMetadata.branch})\n"
     body += f"WebRTC Commit: `{buildMetadata.commit}`\n"
     body += f"SHA 256 checksum: `{buildMetadata.checksum}`"
 
-    fields = { 
-        'name': f'M{release.version}',
-        'tag_name': f'{release.version}.0.0',
+    fields = {
+        'name': f'M{release.milestone}' if release.version == f"{release.milestone}.0.0" else release.version,
+        'tag_name': release.version,
+        'target_commitish': BASE_BRANCH,
         'draft': True,
         'body': body
     }
-    headers = {'accept': 'application/vnd.github.v3+json', 'Authorization': f'token {GITHUB_TOKEN}'}
-    return requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/releases", json = fields, headers = headers).json()
+    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/releases", json=fields, headers=githubHeaders())
+    if response.status_code != requests.codes.created:
+        print(response.json())
+        fail("Failed creating release draft")
+    return response.json()
+
 
 def uploadReleaseAsset(url, assetLocalPath, assetName):
-    url = url.replace(u'{?name,label}','')
-    fileToUpload = open(assetLocalPath, 'rb')  
+    url = url.replace(u'{?name,label}', '')
     size = os.stat(assetLocalPath).st_size
     params = {'name': assetName}
     headers = {'Authorization': f'token {GITHUB_TOKEN}', 'Content-Length': str(size), 'Content-Type': 'Application/zip'}
-    response = requests.post(url, params = params, data = fileToUpload, headers = headers)
+    with open(assetLocalPath, 'rb') as fileToUpload:
+        response = requests.post(url, params=params, data=fileToUpload, headers=headers)
     success = response.status_code == requests.codes.created
     if not success:
         print(response)
     return success
 
+
 def createPullRequest(release, head):
-    headers = {'accept': 'application/vnd.github.v3+json', 'Authorization': f'token {GITHUB_TOKEN}'}
-    body = { 
-        'title': f'Release M{release.version}',
+    body = {
+        'title': f'Release {release.version} (WebRTC M{release.milestone})',
         'head': head,
-        'base': 'latest',
-        'body': f'Updated files for release M{release.version}.'
+        'base': BASE_BRANCH,
+        'body': f'Updated Package.swift and {PODSPEC} for release {release.version} (WebRTC M{release.milestone}).\n\n'
+                f'Merge this PR **before** publishing the draft release: publishing creates the {release.version} tag on main, '
+                f'and SPM reads Package.swift (URL and checksum) from that tag.'
     }
-    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/pulls", json = body, headers = headers)
+    response = requests.post(f"https://api.github.com/repos/{GITHUB_REPO}/pulls", json=body, headers=githubHeaders())
     success = response.status_code == requests.codes.created
     if not success:
         print(response)
     return success
+
+
+def updateFile(path, replacements):
+    with open(path, 'r') as f:
+        content = f.read()
+    for pattern, replacement in replacements:
+        content, count = re.subn(pattern, replacement, content)
+        if count == 0:
+            fail(f"Pattern {pattern!r} not found in {path}")
+    with open(path, 'w') as f:
+        f.write(content)
+
+
+def updatePackageFiles(release, buildMetadata):
+    assetPath = f"{release.version}/{FRAMEWORK_NAME}-M{release.milestone}.xcframework.zip"
+    urlPattern = rf"[0-9]+\.[0-9]+\.[0-9]+/{FRAMEWORK_NAME}-M[0-9]+\.xcframework\.zip"
+    updateFile("Package.swift", [
+        (urlPattern, assetPath),
+        (r'checksum: "[0-9a-f]+"', f'checksum: "{buildMetadata.checksum}"'),
+    ])
+    updateFile(PODSPEC, [
+        (urlPattern, assetPath),
+        (r'spec\.version(\s+)= "[0-9]+\.[0-9]+\.[0-9]+"', rf'spec.version\1= "{release.version}"'),
+    ])
+    updateFile("README.md", [
+        (r'\.upToNextMajor\(from: "[0-9]+\.[0-9]+\.[0-9]+"\)', f'.upToNextMajor(from: "{release.version}")'),
+        (r"pod 'Telnyx-WebRTC-lib', '~> [0-9]+\.[0-9]+\.[0-9]+'", f"pod 'Telnyx-WebRTC-lib', '~> {release.version}'"),
+    ])
+
 
 if __name__ == "__main__":
     if not GITHUB_TOKEN:
-        print("❌ GITHUB_TOKEN environment variable is not provided")
-        os._exit(os.EX_SOFTWARE)
+        fail("GITHUB_TOKEN environment variable is not provided")
 
-    # Get next release details
-    print("➡️ Fetching next release...")
-    nextRelease = getNextRelease()
+    milestoneInput = os.environ.get("MILESTONE", "").strip()
+    if not milestoneInput.isdigit():
+        fail("MILESTONE environment variable must be a milestone number, e.g. MILESTONE=150")
+    milestone = int(milestoneInput)
+    version = os.environ.get("RELEASE_VERSION", "").strip() or f"{milestone}.0.0"
 
-    # Check if it is time for a new reelease
-    if not isReleaseAvailable(nextRelease):
-        print("ℹ️  Next version is not out yet. Skipping build")
-        os._exit(os.EX_OK)
+    print(f"➡️ Resolving WebRTC branch for M{milestone}...")
+    release = getRelease(milestone, version)
+    print(f"✅ {release}\n")
 
-    print(f"✅ {nextRelease}\n")
-    print("✅ New Version is available to build")
+    if releaseExists(release.version):
+        fail(f"Release {release.version} already exists. Set RELEASE_VERSION (e.g. {milestone}.0.1) to rebuild.")
 
-    # Build WebRTC Frameworks
+    # Build WebRTC Frameworks (build.sh fails if the namespace verification fails)
     print("➡️ Building WebRTC Library...")
-    buildSuccess = buildWebRTC(nextRelease.branch)
-    if not buildSuccess:
-        print("❌ WebRTC Build Failed")
-        os._exit(os.EX_SOFTWARE)
-        
+    if not buildWebRTC(release.branch):
+        fail("WebRTC Build Failed")
     print("✅ WebRTC build successful\n")
 
     # Get metadata build file - it has all the information needed about the build
-    outputDir="./out"
+    outputDir = "./out"
     buildMetadata = getBuildMetadata(outputDir)
     print(buildMetadata)
 
-    # Create new release draft
     print("➡️ Creating new release draft...")
-    githubReleaseDraft = createReleaseDraft(nextRelease ,buildMetadata)
+    githubReleaseDraft = createReleaseDraft(release, buildMetadata)
 
-    # Upload asset to github
     print("➡️ Uploading assets to github...")
     uploadURL = githubReleaseDraft['upload_url']
     uploadResultFramework = uploadReleaseAsset(
-        uploadURL, 
+        uploadURL,
         os.path.join(outputDir, buildMetadata.filename),
-        f"WebRTC-M{nextRelease.version}.xcframework.zip"
+        f"{FRAMEWORK_NAME}-M{release.milestone}.xcframework.zip"
     )
-
     uploadResultdSYM = uploadReleaseAsset(
-        uploadURL, 
-        os.path.join(outputDir, buildMetadata.dsym), 
-        f"WebRTC-M{nextRelease.version}-dSYM.zip"
+        uploadURL,
+        os.path.join(outputDir, buildMetadata.dsym),
+        f"{FRAMEWORK_NAME}-M{release.milestone}-dSYM.zip"
     )
-
     if not uploadResultFramework or not uploadResultdSYM:
-        print("❌ Failed uploading asset to github")
-        os._exit(os.EX_SOFTWARE)
+        fail("Failed uploading asset to github")
+    print(f"✅ Successfully created new draft release in github: {githubReleaseDraft['html_url']}")
 
-    print(f"✅ Successfully created new draft release in github: {githubReleaseDraft['url']}")
-
-    # Create new branch with code changes
     print("➡️ Creating local branch...")
-    releaseBranch = f'release-M{nextRelease.version}'
-    os.system(f'git checkout -b {releaseBranch}')
+    releaseBranch = f'release-{release.version}'
+    if os.system(f'git checkout -b {releaseBranch}') != 0:
+        fail(f"Failed creating branch {releaseBranch}")
 
-    # Change code
     print("➡️ Applying code changes...")
-    os.system(f"sed -i '' -E 's/[0-9]+\.[0-9]+\.[0-9]+\/WebRTC-M[0-9]+/{nextRelease.version}.0.0\/WebRTC-M{nextRelease.version}/g' Package.swift WebRTC-lib.podspec")
-    os.system(f"sed -i '' -E 's/checksum: \"[0-9a-f]+\"/checksum: \"{buildMetadata.checksum}\"/g' Package.swift WebRTC-lib.podspec ")
-    os.system(f"sed -i '' -E 's/.upToNextMajor\\(\"[0-9]+\.[0-9]+\.[0-9]+/.upToNextMajor\\(\"{nextRelease.version}.0.0/g' README.md")
-    os.system(f"sed -i '' -E 's/spec.version      = \"[0-9]+\.[0-9]+\.[0-9]+\"/spec.version      = \"{nextRelease.version}.0.0\"/g' WebRTC-lib.podspec")
-    cartageFile = open("WebRTC.json", 'r')
+    updatePackageFiles(release, buildMetadata)
 
-    cartageJSON = json.loads(cartageFile.read())
-    cartageJSON[f'{nextRelease.version}.0.0'] = f'https://github.com/{GITHUB_REPO}/releases/download/{nextRelease.version}.0.0/WebRTC-M{nextRelease.version}.xcframework.zip'
-    cartageFile.close()
-    cartageJSONWrite = open("WebRTC.json", 'w')
-    cartageJSONWrite.write(json.dumps(cartageJSON, indent=4, sort_keys=True))
-    cartageJSONWrite.close()
-
-
-    # Commit and push
     print("➡️ Committing and pushing code to remote...")
-    os.system(f'git add Package.swift WebRTC-lib.podspec README.md WebRTC.json')
-    os.system(f'git commit -m "Updated files for release M{nextRelease.version}"')
-    os.system(f'git push origin {releaseBranch}')
+    os.system(f'git add Package.swift {PODSPEC} README.md')
+    os.system(f'git commit -m "Release {release.version} (WebRTC M{release.milestone})"')
+    if os.system(f'git push origin {releaseBranch}') != 0:
+        fail("Failed pushing release branch")
 
-    # Create PR
     print("➡️ Creating pull request...")
-    prResult = createPullRequest(nextRelease, releaseBranch)
-    if not prResult:
-        print("❌ Failed creating pull request in github")
-        os._exit(os.EX_SOFTWARE)
+    if not createPullRequest(release, releaseBranch):
+        fail("Failed creating pull request in github")
 
-    print(f"✅ Done")
+    print("✅ Done. Merge the PR first, then publish the draft release: the tag is created on main at publish time.")
