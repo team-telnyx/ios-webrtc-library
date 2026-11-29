@@ -1,22 +1,34 @@
 #!/bin/sh
 
-## WebRTC library build script
-## Created by Stasel
+## Telnyx WebRTC library build script
+## Based on the build script by Stasel (https://github.com/stasel/WebRTC)
 ## BSD-3 License
-## 
-## Example usage (from the repository root): BRANCH=branch-heads/7727 MACOS=true IOS=true sh scripts/build.sh
+##
+## Builds Google's WebRTC as `TelnyxWebRTC.xcframework` with Objective-C classes prefixed
+## with `TNX` (e.g. TNXRTCPeerConnection), so it never conflicts with another WebRTC
+## build in the same app. See scripts/telnyx_patch.sh.
+##
+## Example usage (from the repository root): BRANCH=branch-heads/7871 IOS=true sh scripts/build.sh
 
 # Configs
 DEBUG="${DEBUG:-false}"
-BRANCH="${BRANCH:-main}"
+BRANCH="${BRANCH:-branch-heads/7871}" # M150
 IOS="${IOS:-false}"
 MACOS="${MACOS:-false}"
 MAC_CATALYST="${MAC_CATALYST:-false}"
+# Local iteration only (never for releases): skip the source sync / keep previous build output.
+SKIP_SYNC="${SKIP_SYNC:-false}"
+INCREMENTAL="${INCREMENTAL:-false}"
+
+# Telnyx namespace
+export FRAMEWORK_NAME="${FRAMEWORK_NAME:-TelnyxWebRTC}"
+export BUNDLE_ID="${BUNDLE_ID:-com.telnyx.webrtc.lib}"
+export OBJC_PREFIX="${OBJC_PREFIX:-TNX}"
 
 ROOT_DIR="$(pwd)"
 OUTPUT_DIR="${ROOT_DIR}/out"
-XCFRAMEWORK_DIR="${OUTPUT_DIR}/WebRTC.xcframework"
-COMMON_GN_ARGS="is_debug=${DEBUG} rtc_libvpx_build_vp9=true is_component_build=false rtc_include_tests=false rtc_enable_objc_symbol_export=true enable_stripping=true enable_dsyms=true use_lld=true rtc_ios_use_opengl_rendering=true rtc_system_openh264=true rtc_use_h265=true"
+XCFRAMEWORK_DIR="${OUTPUT_DIR}/${FRAMEWORK_NAME}.xcframework"
+COMMON_GN_ARGS="is_debug=${DEBUG} rtc_libvpx_build_vp9=true is_component_build=false rtc_include_tests=false rtc_enable_objc_symbol_export=true enable_stripping=true enable_dsyms=true use_lld=true rtc_ios_use_opengl_rendering=true rtc_system_openh264=true rtc_use_h265=true rtc_objc_prefix=\"${OBJC_PREFIX}\""
 PLISTBUDDY_EXEC="/usr/libexec/PlistBuddy"
 
 
@@ -58,7 +70,7 @@ plist_add_library() {
     local platform_variant=$4
     "$PLISTBUDDY_EXEC" -c "Add :AvailableLibraries: dict"  "${INFO_PLIST}"
     "$PLISTBUDDY_EXEC" -c "Add :AvailableLibraries:${index}:LibraryIdentifier string ${identifier}"  "${INFO_PLIST}"
-    "$PLISTBUDDY_EXEC" -c "Add :AvailableLibraries:${index}:LibraryPath string WebRTC.framework"  "${INFO_PLIST}"
+    "$PLISTBUDDY_EXEC" -c "Add :AvailableLibraries:${index}:LibraryPath string ${FRAMEWORK_NAME}.framework"  "${INFO_PLIST}"
     "$PLISTBUDDY_EXEC" -c "Add :AvailableLibraries:${index}:SupportedArchitectures array"  "${INFO_PLIST}"
     "$PLISTBUDDY_EXEC" -c "Add :AvailableLibraries:${index}:SupportedPlatform string ${platform}"  "${INFO_PLIST}"
     if [ ! -z "$platform_variant" ]; then
@@ -87,18 +99,18 @@ stage_dsym() {
     local identifier=$1
     local build_dir=$2
     local extra_build_dir=$3
-    local dsym="${OUTPUT_DIR}/WebRTC-${identifier}.dSYM"
-    local dwarf="Contents/Resources/DWARF/WebRTC"
+    local dsym="${OUTPUT_DIR}/${FRAMEWORK_NAME}-${identifier}.dSYM"
+    local dwarf="Contents/Resources/DWARF/${FRAMEWORK_NAME}"
     local relocations="Contents/Resources/Relocations"
 
     rm -rf "${dsym}"
-    cp -r "${OUTPUT_DIR}/${build_dir}/WebRTC.dSYM" "${dsym}" || exit 1
+    cp -r "${OUTPUT_DIR}/${build_dir}/${FRAMEWORK_NAME}.dSYM" "${dsym}" || exit 1
 
     if [ ! -z "${extra_build_dir}" ]; then
-        cp -r "${OUTPUT_DIR}/${extra_build_dir}/WebRTC.dSYM/${relocations}/" "${dsym}/${relocations}/"
+        cp -r "${OUTPUT_DIR}/${extra_build_dir}/${FRAMEWORK_NAME}.dSYM/${relocations}/" "${dsym}/${relocations}/"
         lipo -create -output "${dsym}/${dwarf}" \
-            "${OUTPUT_DIR}/${build_dir}/WebRTC.dSYM/${dwarf}" \
-            "${OUTPUT_DIR}/${extra_build_dir}/WebRTC.dSYM/${dwarf}" || exit 1
+            "${OUTPUT_DIR}/${build_dir}/${FRAMEWORK_NAME}.dSYM/${dwarf}" \
+            "${OUTPUT_DIR}/${extra_build_dir}/${FRAMEWORK_NAME}.dSYM/${dwarf}" || exit 1
     fi
 }
 
@@ -119,19 +131,34 @@ ensure_bootstrap || exit 1
 if [ ! -d src ]; then
     fetch --nohooks webrtc_ios || exit 1
 fi
-cd src
-git fetch --all || exit 1
-git checkout "$BRANCH" || exit 1
-cd ..
-gclient sync --with_branch_heads --with_tags || exit 1
+# Undo the Telnyx patch from a previous run so the branch checkout is clean.
+sh "${ROOT_DIR}/scripts/telnyx_patch.sh" revert "${ROOT_DIR}/src" || exit 1
+if [ "$SKIP_SYNC" = true ]; then
+    # Local iteration only: reuse the existing checkout as is.
+    echo "ℹ️  SKIP_SYNC=true: not syncing; using src at $(git -C src describe --all --always 2>/dev/null)"
+else
+    cd src
+    git fetch --all || exit 1
+    git checkout "$BRANCH" || exit 1
+    cd ..
+    gclient sync --with_branch_heads --with_tags || exit 1
+fi
 
 # Step 2.5 - Temp patch for macOS arm64 builds
 # bash "${ROOT_DIR}/scripts/patches/disable_apple_linker.sh" "${ROOT_DIR}/src/build/toolchain/apple/toolchain.gni" || exit 1
 
+# Step 2.6 - Telnyx namespace patch (framework name, bundle id, header imports)
+sh "${ROOT_DIR}/scripts/telnyx_patch.sh" apply "${ROOT_DIR}/src" || exit 1
+
 cd src
 
 # Step 3 - Compile and build all frameworks
-rm -rf $OUTPUT_DIR  
+if [ "$INCREMENTAL" = true ]; then
+    # Local iteration only: keep previous build dirs so ninja only rebuilds what changed.
+    echo "ℹ️  INCREMENTAL=true: keeping ${OUTPUT_DIR}"
+else
+    rm -rf $OUTPUT_DIR
+fi
 
 if [ "$IOS" = true ]; then
     build_iOS "x64" "simulator"
@@ -176,24 +203,24 @@ if [[ "$IOS" = true ]]; then
     plist_add_library $LIB_IOS_INDEX $IOS_LIB_IDENTIFIER "ios"
     plist_add_library $LIB_IOS_SIMULATOR_INDEX $IOS_SIM_LIB_IDENTIFIER "ios" "simulator"
 
-    cp -r "${OUTPUT_DIR}/ios-x64-simulator/WebRTC.framework" "${XCFRAMEWORK_DIR}/${IOS_SIM_LIB_IDENTIFIER}"
-    cp -r "${OUTPUT_DIR}/ios-arm64-device/WebRTC.framework" "${XCFRAMEWORK_DIR}/${IOS_LIB_IDENTIFIER}"
+    cp -r "${OUTPUT_DIR}/ios-x64-simulator/${FRAMEWORK_NAME}.framework" "${XCFRAMEWORK_DIR}/${IOS_SIM_LIB_IDENTIFIER}"
+    cp -r "${OUTPUT_DIR}/ios-arm64-device/${FRAMEWORK_NAME}.framework" "${XCFRAMEWORK_DIR}/${IOS_LIB_IDENTIFIER}"
     stage_dsym "${IOS_LIB_IDENTIFIER}" "ios-arm64-device"
     stage_dsym "${IOS_SIM_LIB_IDENTIFIER}" "ios-x64-simulator" "ios-arm64-simulator"
 
-    LIPO_IOS_FLAGS="${OUTPUT_DIR}/ios-arm64-device/WebRTC.framework/WebRTC"
-    LIPO_IOS_SIM_FLAGS="${OUTPUT_DIR}/ios-x64-simulator/WebRTC.framework/WebRTC ${OUTPUT_DIR}/ios-arm64-simulator/WebRTC.framework/WebRTC"
+    LIPO_IOS_FLAGS="${OUTPUT_DIR}/ios-arm64-device/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}"
+    LIPO_IOS_SIM_FLAGS="${OUTPUT_DIR}/ios-x64-simulator/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME} ${OUTPUT_DIR}/ios-arm64-simulator/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}"
 
     plist_add_architecture $LIB_IOS_INDEX "arm64"
     plist_add_architecture $LIB_IOS_SIMULATOR_INDEX "arm64"
     plist_add_architecture $LIB_IOS_SIMULATOR_INDEX "x86_64"
 
-    lipo -create -output  "${XCFRAMEWORK_DIR}/${IOS_LIB_IDENTIFIER}/WebRTC.framework/WebRTC" ${LIPO_IOS_FLAGS}
-    lipo -create -output "${XCFRAMEWORK_DIR}/${IOS_SIM_LIB_IDENTIFIER}/WebRTC.framework/WebRTC" ${LIPO_IOS_SIM_FLAGS}
+    lipo -create -output  "${XCFRAMEWORK_DIR}/${IOS_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" ${LIPO_IOS_FLAGS}
+    lipo -create -output "${XCFRAMEWORK_DIR}/${IOS_SIM_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" ${LIPO_IOS_SIM_FLAGS}
 
     # codesign simulator framework for local development.
     # This makes it possible for Swift Packages to run Unit Tests and show SwiftUI Previews.
-    xcrun codesign -s - "${XCFRAMEWORK_DIR}/${IOS_SIM_LIB_IDENTIFIER}/WebRTC.framework/WebRTC"
+    xcrun codesign -s - "${XCFRAMEWORK_DIR}/${IOS_SIM_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}"
 
     LIB_COUNT=$((LIB_COUNT+2))
 fi
@@ -208,7 +235,7 @@ if [ "$MACOS" = true ]; then
     plist_add_architecture $LIB_COUNT "x86_64"
     plist_add_architecture $LIB_COUNT "arm64"
 
-    cp -RP "${OUTPUT_DIR}/macos-x64/WebRTC.framework" "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}"
+    cp -RP "${OUTPUT_DIR}/macos-x64/${FRAMEWORK_NAME}.framework" "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}"
     stage_dsym "${MAC_LIB_IDENTIFIER}" "macos-x64" "macos-arm64"
 
     # The generated macOS framework bundle contains only the umbrella header:
@@ -216,10 +243,10 @@ if [ "$MACOS" = true ]; then
     # gen/ directory and never staged into the bundle, which makes the
     # framework unusable (https://github.com/stasel/WebRTC/issues/132).
     # Copy them in until this is fixed upstream.
-    cp "${OUTPUT_DIR}/macos-x64/gen/sdk/WebRTC.framework/Headers/"*.h "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}/WebRTC.framework/Versions/A/Headers/" || exit 1
-    fix_privacy_manifest "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}/WebRTC.framework"
+    cp "${OUTPUT_DIR}/macos-x64/gen/sdk/${FRAMEWORK_NAME}.framework/Headers/"*.h "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework/Versions/A/Headers/" || exit 1
+    fix_privacy_manifest "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework"
 
-    lipo -create -output "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}/WebRTC.framework/Versions/A/WebRTC" "${OUTPUT_DIR}/macos-x64/WebRTC.framework/WebRTC" "${OUTPUT_DIR}/macos-arm64/WebRTC.framework/WebRTC"
+    lipo -create -output "${XCFRAMEWORK_DIR}/${MAC_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework/Versions/A/${FRAMEWORK_NAME}" "${OUTPUT_DIR}/macos-x64/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" "${OUTPUT_DIR}/macos-arm64/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}"
     LIB_COUNT=$((LIB_COUNT+1))
 fi
 
@@ -233,26 +260,29 @@ if [ "$MAC_CATALYST" = true ]; then
     plist_add_architecture $LIB_COUNT "x86_64"
     plist_add_architecture $LIB_COUNT "arm64"
 
-    cp -RP "${OUTPUT_DIR}/catalyst-x64/WebRTC.framework" "${XCFRAMEWORK_DIR}/${CATALYST_LIB_IDENTIFIER}"
+    cp -RP "${OUTPUT_DIR}/catalyst-x64/${FRAMEWORK_NAME}.framework" "${XCFRAMEWORK_DIR}/${CATALYST_LIB_IDENTIFIER}"
     stage_dsym "${CATALYST_LIB_IDENTIFIER}" "catalyst-x64" "catalyst-arm64"
 
-    fix_privacy_manifest "${XCFRAMEWORK_DIR}/${CATALYST_LIB_IDENTIFIER}/WebRTC.framework"
-    lipo -create -output "${XCFRAMEWORK_DIR}/${CATALYST_LIB_IDENTIFIER}/WebRTC.framework/Versions/A/WebRTC" "${OUTPUT_DIR}/catalyst-x64/WebRTC.framework/WebRTC" "${OUTPUT_DIR}/catalyst-arm64/WebRTC.framework/WebRTC"
+    fix_privacy_manifest "${XCFRAMEWORK_DIR}/${CATALYST_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework"
+    lipo -create -output "${XCFRAMEWORK_DIR}/${CATALYST_LIB_IDENTIFIER}/${FRAMEWORK_NAME}.framework/Versions/A/${FRAMEWORK_NAME}" "${OUTPUT_DIR}/catalyst-x64/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" "${OUTPUT_DIR}/catalyst-arm64/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}"
     LIB_COUNT=$((LIB_COUNT+1))
 fi
 
 # Step 6 - Add license file to the framework
 cp LICENSE ${XCFRAMEWORK_DIR}
 
+# Step 6.5 - Fail the build if anything is still in the `WebRTC` / `RTC` namespace
+sh "${ROOT_DIR}/scripts/verify_namespace.sh" "${XCFRAMEWORK_DIR}" || exit 1
+
 # Step 7 - archive the framework
 cd "${OUTPUT_DIR}"
 NOW=$(date -u +"%Y-%m-%dT%H-%M-%S")
-OUTPUT_NAME=WebRTC-$NOW.xcframework.zip
-zip --symlinks -rq $OUTPUT_NAME WebRTC.xcframework/
+OUTPUT_NAME=${FRAMEWORK_NAME}-$NOW.xcframework.zip
+zip --symlinks -rq $OUTPUT_NAME ${FRAMEWORK_NAME}.xcframework/
 
 # Step 8 - archive the dSYM files
-DSYM_OUTPUT_NAME=WebRTC-$NOW-dSYM.zip
-zip -rmq $DSYM_OUTPUT_NAME WebRTC-*.dSYM
+DSYM_OUTPUT_NAME=${FRAMEWORK_NAME}-$NOW-dSYM.zip
+zip -rmq $DSYM_OUTPUT_NAME ${FRAMEWORK_NAME}-*.dSYM
 
 # Step 9 - calculate SHA256 checksum
 CHECKSUM=$(shasum -a 256 $OUTPUT_NAME | awk '{ print $1 }')
